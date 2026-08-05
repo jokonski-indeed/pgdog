@@ -4,7 +4,7 @@ use tokio::time::sleep;
 
 use crate::backend::pool::{Address, Config, Error, PoolConfig, Request};
 use crate::backend::replication::publisher::Lsn;
-use crate::config::{LoadBalancingStrategy, Role};
+use crate::config::{LoadBalancingStrategy, PoolerMode, Role};
 use pgdog_stats::{LsnStats as StatsLsnStats, ReplicaLag};
 
 use super::*;
@@ -53,6 +53,18 @@ fn set_lsn_stats(target: &Target, replica: bool, lsn: i64) {
         lsn: Lsn::from_i64(lsn),
         offset_bytes: lsn,
         fetched: std::time::SystemTime::now(),
+        ..Default::default()
+    }
+    .into();
+    *target.pool.inner().lsn_stats.write() = stats;
+}
+
+fn set_lsn_stats_fetched(target: &Target, replica: bool, lsn: i64, fetched: std::time::SystemTime) {
+    let stats: crate::backend::pool::lsn_monitor::LsnStats = StatsLsnStats {
+        replica,
+        lsn: Lsn::from_i64(lsn),
+        offset_bytes: lsn,
+        fetched,
         ..Default::default()
     }
     .into();
@@ -1396,6 +1408,144 @@ async fn test_redetect_roles_marks_auto_targets_replicas_when_all_valid_targets_
     );
     assert!(lb.roles_detected());
     assert!(lb.has_replicas());
+}
+
+#[test]
+fn test_redetect_roles_does_not_elect_stale_false_snapshot() {
+    let mut stale_writer = create_test_pool_config("127.0.0.1", 5432);
+    stale_writer.address.configured_role = Role::Auto;
+    stale_writer.config.inner.role_detection = true;
+    stale_writer.config.inner.lsn_check_interval = Duration::from_secs(1);
+    stale_writer.config.inner.lsn_check_timeout = Duration::from_millis(100);
+
+    let mut fresh_replica = create_test_pool_config("localhost", 5432);
+    fresh_replica.address.configured_role = Role::Auto;
+    fresh_replica.config.inner.role_detection = true;
+    fresh_replica.config.inner.lsn_check_interval = Duration::from_secs(1);
+    fresh_replica.config.inner.lsn_check_timeout = Duration::from_millis(100);
+
+    let lb = LoadBalancer::new(
+        &None,
+        &[stale_writer, fresh_replica],
+        LoadBalancingStrategy::Random,
+        ReadWriteSplit::IncludePrimary,
+        Default::default(),
+    );
+
+    set_lsn_stats_fetched(
+        &lb.targets[0],
+        false,
+        100,
+        std::time::SystemTime::now() - Duration::from_secs(10),
+    );
+    set_lsn_stats(&lb.targets[1], true, 200);
+
+    assert!(!lb.redetect_roles());
+    assert!(lb.primary_target().is_none());
+    assert_eq!(lb.targets[0].role(), Role::Auto);
+    assert_eq!(lb.targets[1].role(), Role::Replica);
+}
+
+#[test]
+fn test_role_stats_fresh_has_absolute_cap() {
+    let mut stale_writer = create_test_pool_config("127.0.0.1", 5432);
+    stale_writer.address.configured_role = Role::Auto;
+    stale_writer.config.inner.role_detection = true;
+    stale_writer.config.inner.lsn_check_interval = Duration::from_secs(300);
+    stale_writer.config.inner.lsn_check_timeout = Duration::from_secs(5);
+
+    let mut fresh_replica = create_test_pool_config("localhost", 5432);
+    fresh_replica.address.configured_role = Role::Auto;
+    fresh_replica.config.inner.role_detection = true;
+    fresh_replica.config.inner.lsn_check_interval = Duration::from_secs(300);
+    fresh_replica.config.inner.lsn_check_timeout = Duration::from_secs(5);
+
+    let lb = LoadBalancer::new(
+        &None,
+        &[stale_writer, fresh_replica],
+        LoadBalancingStrategy::Random,
+        ReadWriteSplit::IncludePrimary,
+        Default::default(),
+    );
+
+    set_lsn_stats_fetched(
+        &lb.targets[0],
+        false,
+        100,
+        std::time::SystemTime::now() - Duration::from_secs(31),
+    );
+    set_lsn_stats(&lb.targets[1], true, 200);
+
+    assert!(!lb.redetect_roles());
+    assert!(lb.primary_target().is_none());
+    assert_eq!(lb.targets[0].role(), Role::Auto);
+    assert_eq!(lb.targets[1].role(), Role::Replica);
+}
+
+#[tokio::test]
+async fn test_concurrent_cold_primary_checkouts_reach_resolved_pool() {
+    let mut primary = create_test_pool_config("127.0.0.1", 5432);
+    primary.address.configured_role = Role::Auto;
+    primary.config.inner.role_detection = true;
+    primary.config.inner.pooler_mode = PoolerMode::Session;
+    primary.config.inner.min = 1;
+    primary.config.inner.max = 512;
+    primary.config.inner.checkout_timeout = Duration::from_secs(30);
+
+    let mut unresolved_replica = create_test_pool_config("localhost", 5432);
+    unresolved_replica.address.configured_role = Role::Auto;
+    unresolved_replica.config.inner.role_detection = true;
+    unresolved_replica.config.inner.pooler_mode = PoolerMode::Session;
+    unresolved_replica.config.inner.min = 1;
+    unresolved_replica.config.inner.max = 512;
+    unresolved_replica.config.inner.checkout_timeout = Duration::from_secs(30);
+
+    let lb = LoadBalancer::new(
+        &None,
+        &[primary, unresolved_replica],
+        LoadBalancingStrategy::Random,
+        ReadWriteSplit::IncludePrimary,
+        Default::default(),
+    );
+
+    set_lsn_stats(&lb.targets[0], false, 100);
+    assert!(lb.redetect_roles());
+    assert!(lb.primary_target().is_some());
+    assert!(!lb.roles_detected());
+
+    let primary = lb.primary().unwrap().clone();
+    primary.lock().online = true;
+
+    let mut checkouts = Vec::new();
+    for _ in 0..60 {
+        let lb = lb.clone();
+        checkouts.push(tokio::spawn(async move {
+            lb.get_primary(&Request::default()).await
+        }));
+    }
+
+    for _ in 0..100 {
+        if primary.lock().waiting.len() == 60 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(
+        primary.lock().waiting.len(),
+        60,
+        "resolved primary demand must reach the cold pool"
+    );
+
+    for checkout in &checkouts {
+        checkout.abort();
+    }
+    for checkout in checkouts {
+        let _ = checkout.await;
+    }
+    assert!(primary.lock().waiting.is_empty());
+
+    lb.shutdown();
 }
 
 #[tokio::test]

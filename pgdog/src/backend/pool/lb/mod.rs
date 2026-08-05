@@ -18,7 +18,9 @@ use crate::{
     net::Parameters,
 };
 
-use super::{Error, Guard, Oids, Pool, PoolConfig, Request};
+use super::{
+    Error, Guard, LsnStats, Oids, Pool, PoolConfig, Request, lsn_monitor::MAX_ROLE_STATS_AGE,
+};
 use crate::util::safe_timeout;
 
 pub mod ban;
@@ -152,9 +154,8 @@ impl LoadBalancer {
     }
 
     /// Detect database roles from pg_is_in_recovery() and
-    /// return new primary (if any), and replicas.
+    /// return whether the primary assignment changed.
     pub fn redetect_roles(&self) -> bool {
-        let mut promoted = false;
         let roles_detected_before = self.roles_detected();
 
         let mut targets = self
@@ -174,37 +175,98 @@ impl LoadBalancer {
         let now = SystemTime::now();
         targets.sort_by_cached_key(|target| target.0.lsn_age(now));
 
-        let primary = targets
+        let primary = targets.iter().position(|(stats, target)| {
+            !stats.replica && Self::role_stats_fresh(target, stats, now)
+        });
+
+        let desired = targets
             .iter()
-            .position(|target| !target.0.replica && target.0.valid());
+            .enumerate()
+            .map(|(index, (stats, target))| {
+                if Some(index) == primary {
+                    Role::Primary
+                } else if Self::role_stats_fresh(target, stats, now) {
+                    Role::Replica
+                } else if !stats.valid() {
+                    // No observation yet: preserve the configured/previous
+                    // label, but get_primary_internal still refuses an
+                    // invalid auto-role primary.
+                    target.role()
+                } else {
+                    // A previously valid but now stale sample is unknown.
+                    Role::Auto
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let mut any_changed = false;
+        let mut primary_changed = false;
+
+        // Revoke old primaries before publishing a new one. A short no-primary
+        // window is safer than exposing two writer targets.
+        for (index, (_, target)) in targets.iter().enumerate() {
+            let new = desired[index];
+            if target.role() == Role::Primary && new != Role::Primary {
+                primary_changed = true;
+            }
+            if new != Role::Primary {
+                any_changed |= target.set_role(new);
+            }
+        }
 
         if let Some(primary) = primary {
-            promoted = targets[primary].1.set_role(Role::Primary);
-
-            if promoted {
-                warn!("new primary chosen: {}", targets[primary].1.pool.addr());
+            let target = &targets[primary].1;
+            if target.role() != Role::Primary {
+                warn!("new primary chosen: {}", target.pool.addr());
+                primary_changed = true;
             }
-
-            // Demote everyone else to replicas.
-            targets
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != primary)
-                .for_each(|(_, target)| {
-                    target.1.set_role(Role::Replica);
-                });
-        } else if targets.iter().all(|target| target.0.valid()) {
-            // All targets are replicas until we get a primary.
-            targets.iter().for_each(|target| {
-                target.1.set_role(Role::Replica);
-            });
+            any_changed |= target.set_role(Role::Primary);
+        } else {
+            // A stale false value must not win an election over fresh replica
+            // observations. Ask every target to refresh immediately.
+            self.request_role_checks();
         }
 
-        if promoted || (!roles_detected_before && self.roles_detected()) {
-            self.role_detection.notify_one();
+        if any_changed || (!roles_detected_before && self.roles_detected()) {
+            self.role_detection.notify_waiters();
         }
 
-        promoted
+        primary_changed
+    }
+
+    fn role_stats_fresh(target: &Target, stats: &LsnStats, now: SystemTime) -> bool {
+        let relative_max_age = target
+            .pool
+            .config()
+            .lsn_check_interval
+            .saturating_mul(2)
+            .saturating_add(target.pool.config().lsn_check_timeout);
+        let max_age = relative_max_age.min(MAX_ROLE_STATS_AGE);
+        stats.valid() && stats.lsn_age(now) <= max_age
+    }
+
+    fn auto_role(&self) -> bool {
+        !self.targets.is_empty() && self.targets.iter().all(|target| target.pool.auto_role())
+    }
+
+    fn target_is_current_primary(target: &Target) -> bool {
+        let stats = target.pool.lsn_stats();
+        target.role() == Role::Primary
+            && !stats.replica
+            && Self::role_stats_fresh(target, &stats, SystemTime::now())
+    }
+
+    fn primary_resolved(&self) -> bool {
+        match self.primary_target() {
+            Some(target) => !self.auto_role() || Self::target_is_current_primary(target),
+            None => self.roles_detected(),
+        }
+    }
+
+    fn request_role_checks(&self) {
+        self.targets
+            .iter()
+            .for_each(|target| target.pool.request_lsn_check());
     }
 
     /// Launch replica pools and start the monitor.
@@ -307,24 +369,28 @@ impl LoadBalancer {
         result
     }
 
-    /// Block until role detection has assigned every `Auto` target to
-    /// `Primary` or `Replica`. The wakeup is driven by `pick_primary`, so
-    /// if no primary is ever elected (e.g. LSN stats never populate),
-    /// callers will block until their `checkout_timeout` fires.
-    async fn wait_roles_detected(&self) -> Result<(), Error> {
-        if !self.roles_detected() {
-            if safe_timeout(self.checkout_timeout, self.role_detection.notified())
-                .await
-                .is_err()
-            {
-                return Err(Error::CheckoutTimeout);
-            };
-            // Chain the wakeup so any other waiter that arrived after us
-            // also gets released without needing another promotion event.
-            self.role_detection.notify_one();
+    /// Block until a fresh primary is available or every target is known to be
+    /// a replica. Unresolved replica targets must not prevent demand from
+    /// reaching an already resolved primary pool.
+    async fn wait_primary_resolved(&self) -> Result<(), Error> {
+        if self.primary_resolved() {
+            return Ok(());
         }
 
-        Ok(())
+        self.request_role_checks();
+        safe_timeout(self.checkout_timeout, async {
+            loop {
+                let notified = self.role_detection.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.primary_resolved() {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .map_err(|_| Error::CheckoutTimeout)
     }
 
     /// True once no target is still in the `Auto` state.
@@ -340,12 +406,25 @@ impl LoadBalancer {
     }
 
     async fn get_primary_internal(&self, request: &Request) -> Result<Guard, Error> {
-        self.wait_roles_detected().await?;
-        self.primary_target()
-            .ok_or(Error::NoPrimary)?
-            .pool
-            .get(request)
-            .await
+        self.wait_primary_resolved().await?;
+        let target = self.primary_target().ok_or(Error::NoPrimary)?;
+
+        if self.auto_role() && !Self::target_is_current_primary(target) {
+            self.request_role_checks();
+            return Err(Error::NoPrimary);
+        }
+
+        let guard = target.pool.get(request).await?;
+
+        // Role data can change while checkout waits. Never hand a newly bound
+        // session a target whose latest fresh self-report is no longer primary.
+        if self.auto_role() && !Self::target_is_current_primary(target) {
+            drop(guard);
+            self.request_role_checks();
+            return Err(Error::NoPrimary);
+        }
+
+        Ok(guard)
     }
 
     async fn get_internal(&self, request: &Request) -> Result<Guard, Error> {

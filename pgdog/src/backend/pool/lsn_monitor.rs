@@ -19,6 +19,18 @@ use crate::util::{safe_interval, safe_sleep, safe_timeout};
 use pgdog_stats::LsnStats as StatsLsnStats;
 pub use pgdog_stats::replication::ReplicaLag;
 
+pub(super) const MAX_ROLE_STATS_AGE: Duration = Duration::from_secs(30);
+
+/// Keep automatic-role probes frequent enough for at least one retry before
+/// the current observation reaches its absolute expiry.
+pub(super) fn effective_lsn_check_interval(configured: Duration, role_detection: bool) -> Duration {
+    if role_detection {
+        configured.min(MAX_ROLE_STATS_AGE / 3)
+    } else {
+        configured
+    }
+}
+
 static AURORA_DETECTION_QUERY: &str = "SELECT aurora_version()";
 
 static LSN_QUERY: &str = "
@@ -185,17 +197,22 @@ impl LsnMonitor {
     async fn spawn(&self) {
         select! {
             _ = safe_sleep(self.pool.config().lsn_check_delay) => {},
+            _ = self.pool.inner().lsn_check.notified() => {},
             _ = self.pool.comms().shutdown.cancelled() => { return; }
         }
 
         debug!("lsn monitor loop is running [{}]", self.pool.addr());
 
         let mut aurora_detected: Option<bool> = None;
-        let mut interval = safe_interval(self.pool.config().lsn_check_interval);
+        let mut interval = safe_interval(effective_lsn_check_interval(
+            self.pool.config().lsn_check_interval,
+            self.pool.config().role_detection,
+        ));
 
         loop {
             select! {
                 _ = interval.tick() => {},
+                _ = self.pool.inner().lsn_check.notified() => {},
                 _ = self.pool.comms().shutdown.cancelled() => { break; }
             }
 
@@ -233,15 +250,7 @@ impl LsnMonitor {
         if let Some(row) = self.run_query(&mut conn, query).await {
             drop(conn);
             let stats = LsnStats::from_row(row, aurora);
-            {
-                let mut guard = self.pool.inner().lsn_stats.write();
-                // Notify that the role changed and the shard monitor
-                // should immediately resynchronize.
-                if stats.replica != guard.replica {
-                    self.pool.inner().lsn_role_change.notify_one();
-                }
-                (*guard) = stats;
-            }
+            self.pool.update_lsn_stats(stats);
             trace!("lsn monitor stats updated [{}]", self.pool.addr());
         }
 
@@ -301,6 +310,38 @@ mod test {
         let pool = Pool::new_test();
         pool.launch();
         LsnMonitor { pool }
+    }
+
+    #[test]
+    fn test_auto_role_probe_interval_cannot_outlive_freshness() {
+        assert_eq!(
+            effective_lsn_check_interval(Duration::from_secs(300), true),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            effective_lsn_check_interval(Duration::from_secs(2), true),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            effective_lsn_check_interval(Duration::from_secs(300), false),
+            Duration::from_secs(300)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_requested_lsn_check_runs_before_configured_interval() {
+        let monitor = monitor();
+
+        monitor.pool.request_lsn_check();
+        timeout(Duration::from_secs(2), async {
+            while !monitor.pool.lsn_stats().valid() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("requested LSN check did not run");
+
+        monitor.pool.shutdown();
     }
 
     #[tokio::test]
@@ -384,6 +425,10 @@ mod test {
         }
         .into();
 
+        let notified = monitor.pool.inner().lsn_role_change.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         // The check observes the local primary (replica = false), a role
         // change, so it must fire the role-change notification.
         let result = monitor.run_check(Some(false)).await;
@@ -391,12 +436,7 @@ mod test {
         assert!(!monitor.pool.lsn_stats().replica);
 
         assert!(
-            timeout(
-                Duration::from_millis(200),
-                monitor.pool.inner().lsn_role_change.notified()
-            )
-            .await
-            .is_ok(),
+            timeout(Duration::from_millis(200), notified).await.is_ok(),
             "role change should have been notified"
         );
 

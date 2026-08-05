@@ -1,5 +1,5 @@
 use crate::{
-    backend::pool::lsn_monitor::{LsnStats, ReplicaLag},
+    backend::pool::lsn_monitor::{LsnStats, ReplicaLag, effective_lsn_check_interval},
     tasks,
 };
 
@@ -47,8 +47,10 @@ impl ShardMonitor {
 
 impl ShardMonitor {
     async fn spawn(&self) {
-        let maintenance = (self.shard.comms().lsn_check_interval / 2)
-            .clamp(Duration::from_millis(333), Duration::MAX);
+        let mut detector = RoleDetector::new(&self.shard);
+        let lsn_check_interval =
+            effective_lsn_check_interval(self.shard.comms().lsn_check_interval, detector.enabled());
+        let maintenance = (lsn_check_interval / 2).clamp(Duration::from_millis(333), Duration::MAX);
         let mut maintenance = safe_interval(maintenance);
 
         debug!(
@@ -56,8 +58,6 @@ impl ShardMonitor {
             self.shard.number(),
             self.shard.identifier()
         );
-
-        let mut detector = RoleDetector::new(&self.shard);
 
         if detector.enabled() {
             info!(
@@ -78,18 +78,26 @@ impl ShardMonitor {
                 role_changes.push(notified);
             }
 
-            select! {
+            let role_changed = select! {
                 // Updates replica lag regularly.
                 _ = maintenance.tick() => {
                     if !self.shard.online() {
                         break;
                     }
+                    false
                 },
                 // Role change needs us to run this asap.
-                _ = role_changes.next() => {}
+                _ = role_changes.next() => { true }
                 _ = self.shard.comms().shutdown.cancelled() => {
                     break;
                 },
+            };
+
+            if role_changed {
+                // One pool's self-report changed. Refresh every target now so
+                // the next election does not mix that observation with data
+                // left over from the previous topology.
+                self.shard.pool_iter().for_each(Pool::request_lsn_check);
             }
 
             if detector.changed() {
@@ -286,8 +294,12 @@ mod test {
     async fn test_monitor_updates_roles_on_failover() {
         crate::logger();
 
-        let primary = Some(&pool_config(Address::new_test()));
+        let primary = Some(&pool_config(Address {
+            port: 15432,
+            ..Address::new_test()
+        }));
         let replicas = [pool_config(Address {
+            port: 15433,
             configured_role: Role::Auto,
             ..Address::new_test()
         })];
@@ -311,9 +323,8 @@ mod test {
         set_lsn_stats(&shard, 0, true, 100);
         set_lsn_stats(&shard, 1, false, 200);
 
-        // Launch brings pools online and spawns ShardMonitor. The per-pool LSN
-        // monitors sleep for the default 5s delay, so they won't clobber the
-        // stats we set during this test.
+        // Unused ports keep real probes from replacing the synthetic role
+        // evidence when the monitor requests a full-shard refresh.
         shard.launch();
 
         // Initially the configured primary (index 1) holds the primary role.

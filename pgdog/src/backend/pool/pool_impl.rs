@@ -48,6 +48,7 @@ pub(crate) struct InnerSync {
     pub(super) params: OnceCell<Parameters>,
     pub(super) lsn_stats: RwLock<LsnStats>,
     pub(super) lsn_role_change: Notify,
+    pub(super) lsn_check: Notify,
     role: RwLock<Arc<AtomicU8>>,
     pub(super) oids: Arc<Oids>,
 }
@@ -80,6 +81,7 @@ impl Pool {
                 params: OnceCell::new(),
                 lsn_stats: RwLock::new(LsnStats::default()),
                 lsn_role_change: Notify::new(),
+                lsn_check: Notify::new(),
                 role: RwLock::new(Arc::new(AtomicU8::new(
                     config.address.configured_role.into(),
                 ))),
@@ -501,6 +503,25 @@ impl Pool {
     /// LSN stats
     pub fn lsn_stats(&self) -> LsnStats {
         *self.inner().lsn_stats.read()
+    }
+
+    /// Publish a new self-reported role/LSN snapshot.
+    pub(crate) fn update_lsn_stats(&self, stats: LsnStats) {
+        let role_changed = {
+            let mut guard = self.inner.lsn_stats.write();
+            let role_changed = stats.replica != guard.replica;
+            *guard = stats;
+            role_changed
+        };
+
+        if role_changed {
+            self.inner.lsn_role_change.notify_waiters();
+        }
+    }
+
+    /// Ask this pool's single LSN monitor to probe immediately.
+    pub(crate) fn request_lsn_check(&self) {
+        self.inner.lsn_check.notify_one();
     }
 
     /// Role currently assigned to this pool by its load balancer.
