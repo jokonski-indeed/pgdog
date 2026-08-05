@@ -1,7 +1,7 @@
 //! Connection pool.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::future::try_join_all;
@@ -14,7 +14,7 @@ use tracing::{debug, error};
 
 use crate::backend::pool::LsnStats;
 use crate::backend::{ConnectReason, DisconnectReason, Server, ServerOptions};
-use crate::config::PoolerMode;
+use crate::config::{PoolerMode, Role};
 use crate::net::messages::{BackendPid, FrontendPid};
 use crate::net::{Parameter, Parameters};
 
@@ -48,6 +48,7 @@ pub(crate) struct InnerSync {
     pub(super) params: OnceCell<Parameters>,
     pub(super) lsn_stats: RwLock<LsnStats>,
     pub(super) lsn_role_change: Notify,
+    role: RwLock<Arc<AtomicU8>>,
     pub(super) oids: Arc<Oids>,
 }
 
@@ -79,6 +80,9 @@ impl Pool {
                 params: OnceCell::new(),
                 lsn_stats: RwLock::new(LsnStats::default()),
                 lsn_role_change: Notify::new(),
+                role: RwLock::new(Arc::new(AtomicU8::new(
+                    config.address.configured_role.into(),
+                ))),
                 oids,
             }),
         }
@@ -309,6 +313,10 @@ impl Pool {
         assert!(self.inner.id != destination.id());
         let now = Instant::now();
 
+        // Checked-out guards retain the old Pool. Share its role with the
+        // replacement so both old and new guards observe future assignments.
+        *destination.inner.role.write() = self.inner.role.read().clone();
+
         {
             let mut from_guard = self.lock();
             let mut to_guard = destination.lock();
@@ -493,6 +501,27 @@ impl Pool {
     /// LSN stats
     pub fn lsn_stats(&self) -> LsnStats {
         *self.inner().lsn_stats.read()
+    }
+
+    /// Role currently assigned to this pool by its load balancer.
+    pub(crate) fn role(&self) -> Role {
+        self.inner
+            .role
+            .read()
+            .load(Ordering::Acquire)
+            .try_into()
+            .expect("valid role")
+    }
+
+    /// Update the role shared by the pool and every checked-out guard.
+    pub(crate) fn set_role(&self, role: Role) -> bool {
+        let role = role.into();
+        self.inner.role.read().swap(role, Ordering::AcqRel) != role
+    }
+
+    /// This pool participates in automatic role detection.
+    pub(crate) fn auto_role(&self) -> bool {
+        self.config().role_detection
     }
 
     /// Update pool configuration used in internals.

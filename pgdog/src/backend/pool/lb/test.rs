@@ -59,6 +59,26 @@ fn set_lsn_stats(target: &Target, replica: bool, lsn: i64) {
     *target.pool.inner().lsn_stats.write() = stats;
 }
 
+#[test]
+fn target_role_is_readable_from_auto_role_pool() {
+    let mut config = create_test_pool_config("127.0.0.1", 5432);
+    config.address.configured_role = Role::Auto;
+    config.config.inner.role_detection = true;
+
+    let pool = Pool::new(&config);
+    let target = Target::new(pool.clone(), Role::Primary);
+
+    assert!(pool.auto_role());
+    assert_eq!(pool.role(), Role::Primary);
+
+    target.set_role(Role::Replica);
+    assert_eq!(pool.role(), Role::Replica);
+
+    // ABA is intentional: a re-promoted pool is a valid primary again.
+    target.set_role(Role::Primary);
+    assert_eq!(pool.role(), Role::Primary);
+}
+
 #[tokio::test]
 async fn test_include_primary_if_replica_banned_only_primary() {
     let mut primary = create_test_pool_config("127.0.0.1", 5432);

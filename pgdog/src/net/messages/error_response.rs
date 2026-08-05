@@ -173,6 +173,17 @@ impl ErrorResponse {
         }
     }
 
+    /// A session backend was demoted after it was bound to this client.
+    pub fn primary_role_changed() -> ErrorResponse {
+        ErrorResponse {
+            severity: "FATAL".into(),
+            code: "08006".into(),
+            message: "backend primary role changed; reconnect".into(),
+            routine: Some("client::QueryEngine::preflight_request".into()),
+            ..Default::default()
+        }
+    }
+
     /// Pooler is shutting down.
     pub fn shutting_down() -> ErrorResponse {
         ErrorResponse {
@@ -237,15 +248,15 @@ impl ErrorResponse {
 
     pub fn from_client_err(err: &FrontendError) -> Self {
         use crate::backend::Error as BackendError;
-        if let FrontendError::Backend(BackendError::ExecutionError(err)) = err {
-            *(err.clone())
-        } else {
-            Self {
+        match err {
+            FrontendError::Backend(BackendError::ExecutionError(err)) => *(err.clone()),
+            FrontendError::PrimaryRoleChanged => Self::primary_role_changed(),
+            _ => Self {
                 severity: "FATAL".into(),
                 code: "58000".into(),
                 message: err.to_string(),
                 ..Default::default()
-            }
+            },
         }
     }
 

@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicI64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -38,7 +38,6 @@ mod test;
 pub struct Target {
     pub pool: Pool,
     pub ban: Ban,
-    role: Arc<AtomicU8>,
     pub health: TargetHealth,
     /// Smooth weighted round-robin current weight tracker.
     current_weight: Arc<AtomicI64>,
@@ -46,10 +45,10 @@ pub struct Target {
 
 impl Target {
     pub(super) fn new(pool: Pool, role: Role) -> Self {
+        pool.set_role(role);
         let ban = Ban::new(&pool);
         Self {
             ban,
-            role: Arc::new(AtomicU8::new(role.into())),
             health: pool.inner().health.clone(),
             pool,
             current_weight: Arc::new(AtomicI64::new(0)),
@@ -58,15 +57,12 @@ impl Target {
 
     /// Get role.
     pub(super) fn role(&self) -> Role {
-        let role = self.role.load(Ordering::Relaxed);
-        role.try_into().expect("valid role")
+        self.pool.role()
     }
 
     /// Set role.
     pub(super) fn set_role(&self, role: Role) -> bool {
-        let value = u8::from(role);
-        let old = self.role.swap(value, Ordering::Relaxed);
-        value != old
+        self.pool.set_role(role)
     }
 }
 

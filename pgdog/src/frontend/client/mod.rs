@@ -579,6 +579,11 @@ impl Client {
             query_engine.set_state(state);
         }
 
+        // Preflight the complete buffered pipeline before executing its first
+        // splice. QueryEngine::handle repeats this check per splice to catch a
+        // demotion that races with an already-started pipeline.
+        query_engine.preflight_request(&self.client_request)?;
+
         // If client sent multiple requests, split them up and execute individually.
         let spliced = self.client_request.spliced()?;
         if spliced.is_empty() {

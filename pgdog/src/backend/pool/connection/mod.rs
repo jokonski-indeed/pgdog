@@ -53,6 +53,7 @@ pub struct Connection {
     cluster: Option<Cluster>,
     mirrors: Vec<MirrorHandler>,
     pub_sub: PubSubClient,
+    route_needs_primary: bool,
 }
 
 impl Connection {
@@ -69,6 +70,7 @@ impl Connection {
             database: database.to_owned(),
             mirrors: vec![],
             pub_sub: PubSubClient::new(),
+            route_needs_primary: false,
         };
 
         if !admin {
@@ -172,6 +174,7 @@ impl Connection {
             self.binding =
                 Binding::MultiShard(shards, Box::new(MultiShard::new(shard_indices, route)));
         }
+        self.route_needs_primary = !route.is_read();
 
         Ok(())
     }
@@ -469,6 +472,11 @@ impl Connection {
     #[inline]
     pub(crate) fn pooler_mode(&self) -> PoolerMode {
         self.cluster().map(|c| c.pooler_mode()).unwrap_or_default()
+    }
+
+    /// A primary-routed session is bound to a pool that is no longer primary.
+    pub(crate) fn session_role_changed(&self) -> bool {
+        self.session_mode() && self.route_needs_primary && self.binding.no_longer_primary()
     }
 
     /// This is an admin DB connection.

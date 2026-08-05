@@ -48,6 +48,9 @@ pub enum Error {
     #[error("cluster start timeout")]
     ClusterStart,
 
+    #[error("backend primary role changed; reconnect")]
+    PrimaryRoleChanged,
+
     #[error("join error")]
     Join(#[from] tokio::task::JoinError),
 

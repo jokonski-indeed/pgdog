@@ -158,6 +158,11 @@ pub fn load_test_with_pooler_mode(pooler_mode: PoolerMode) {
 }
 
 #[cfg(test)]
+pub fn load_test_auto_session() {
+    load_test_with_user_and_pooler_mode("pgdog", PoolerMode::Session, Role::Auto)
+}
+
+#[cfg(test)]
 pub fn load_test_with_user(user: &str) {
     load_test_with_user_and_pooler_mode(user, PoolerMode::Transaction, Role::Primary)
 }

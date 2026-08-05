@@ -2,7 +2,8 @@ use crate::{
     backend::pool::{Connection, Request},
     config::config,
     frontend::{
-        BufferedQuery, Client, ClientComms, Command, Error, Router, RouterContext, Stats,
+        BufferedQuery, Client, ClientComms, ClientRequest, Command, Error, Router, RouterContext,
+        Stats,
         client::query_engine::{hooks::QueryEngineHooks, route_query::ClusterCheck},
         router::{Route, parser::Shard},
     },
@@ -66,6 +67,8 @@ pub struct QueryEngine {
     // They will remain pinned to their connection until they unpin manually
     // or disconnect.
     manual_lock: bool,
+    #[cfg(test)]
+    test_role_changed: bool,
 }
 
 impl QueryEngine {
@@ -89,6 +92,11 @@ impl QueryEngine {
             router: Router::default(),
             advisory_locks: AdvisoryLocks::default(),
             manual_lock: false,
+            #[cfg(test)]
+            test_role_changed: params
+                .get("pgdog.test_role_changed")
+                .and_then(|value| value.as_str())
+                .is_some_and(|value| value == "true"),
         })
     }
 
@@ -116,6 +124,11 @@ impl QueryEngine {
         self.stats
             .received(context.client_request.total_message_len());
         self.set_state(State::Active); // Client is active.
+
+        // Recheck every splice as well as the whole pipeline preflight in
+        // Client::client_messages. This closes a role-change race between
+        // consecutive Execute messages without interrupting an in-flight one.
+        self.preflight_request(context.client_request)?;
 
         log_query_stdout(context);
 
@@ -263,6 +276,24 @@ impl QueryEngine {
         }
 
         self.update_stats(context);
+
+        Ok(())
+    }
+
+    /// Reject a complete executable request before it sends anything to a
+    /// primary-routed session backend whose auto-role pool is no longer primary.
+    pub(crate) fn preflight_request(&mut self, request: &ClientRequest) -> Result<(), Error> {
+        let role_changed = self.backend.session_role_changed();
+        #[cfg(test)]
+        let role_changed = role_changed || self.test_role_changed;
+
+        if request.is_executable() && role_changed {
+            // Do not return this socket to the pool and do not transparently
+            // rebind session state. The caller maps the error to FATAL 08006
+            // and drops the frontend connection.
+            self.backend.force_close();
+            return Err(Error::PrimaryRoleChanged);
+        }
 
         Ok(())
     }

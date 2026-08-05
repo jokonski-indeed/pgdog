@@ -7,6 +7,7 @@ use tokio::{spawn, time::Instant};
 use tracing::{debug, error};
 
 use crate::backend::{Error, Server};
+use crate::config::Role;
 use crate::state::State;
 
 use super::{Pool, cleanup::Cleanup};
@@ -49,6 +50,11 @@ impl Guard {
             reset: false,
             locked: false,
         }
+    }
+
+    /// This auto-role pool is no longer assigned the primary role.
+    pub(crate) fn no_longer_primary(&self) -> bool {
+        self.pool.auto_role() && self.pool.role() != Role::Primary
     }
 
     /// Mark or unmark this checkout as pinned to its client. Propagates to

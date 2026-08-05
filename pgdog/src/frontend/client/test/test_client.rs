@@ -316,6 +316,11 @@ impl SpawnedClient {
         Self::new(params).await
     }
 
+    /// Start a full client task using configuration installed by the test.
+    pub(crate) async fn new_configured(params: Parameters) -> Self {
+        Self::new(params).await
+    }
+
     /// Spawn a client through the full login path, including authentication.
     ///
     /// Config needs to be loaded.

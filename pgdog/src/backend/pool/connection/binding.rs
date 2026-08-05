@@ -68,6 +68,15 @@ impl Binding {
         }
     }
 
+    /// One of the auto-role pools backing this binding is no longer primary.
+    pub(crate) fn no_longer_primary(&self) -> bool {
+        match self {
+            Binding::Direct(guard, _) => guard.no_longer_primary(),
+            Binding::MultiShard(guards, _) => guards.iter().any(Guard::no_longer_primary),
+            Binding::Admin(_) | Binding::NotConnected => false,
+        }
+    }
+
     /// Number of PostgreSQL servers we are connected to.
     ///
     /// For direct-to-shard queries, that'll be 1. For cross-shard queries,
