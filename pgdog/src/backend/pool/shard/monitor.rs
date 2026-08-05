@@ -68,11 +68,15 @@ impl ShardMonitor {
         }
 
         loop {
-            let mut role_changes = self
-                .shard
-                .pool_iter()
-                .map(|pool| pool.inner().lsn_role_change.notified())
-                .collect::<FuturesUnordered<_>>();
+            let mut role_changes = FuturesUnordered::new();
+            for pool in self.shard.pool_iter() {
+                let mut notified = Box::pin(pool.inner().lsn_role_change.notified());
+                // Register before the select condition is evaluated so a
+                // notify_waiters call cannot slip between construction and
+                // the future's first poll.
+                notified.as_mut().enable();
+                role_changes.push(notified);
+            }
 
             select! {
                 // Updates replica lag regularly.
